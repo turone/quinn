@@ -224,6 +224,21 @@ impl Assembler {
         Ok(())
     }
 
+    /// Whether the application has read every byte before `end`
+    pub(super) fn has_read_prefix(&self, end: u64) -> bool {
+        match &self.state {
+            State::Ordered => self.bytes_read >= end,
+            State::Unordered { recvd } => {
+                end == 0
+                    || (recvd
+                        .peek_min()
+                        .is_some_and(|range| range.start == 0 && range.end >= end)
+                        // The heap yields the buffer with the lowest offset first
+                        && self.data.peek().is_none_or(|first| first.offset >= end))
+            }
+        }
+    }
+
     /// Number of bytes consumed by the application
     pub(super) fn bytes_read(&self) -> u64 {
         self.bytes_read
@@ -234,6 +249,31 @@ impl Assembler {
         self.data.clear();
         self.buffered = 0;
         self.allocated = 0;
+    }
+
+    /// Discard buffered data at or past `end`
+    pub(super) fn truncate(&mut self, end: u64) {
+        if end == 0 {
+            self.clear();
+            return;
+        }
+        // `BinaryHeap` has no `retain_mut`, and shortening a buffer changes where it sorts among
+        // buffers with the same offset, so the heap is rebuilt from the buffers that are kept
+        let mut buffers = mem::take(&mut self.data).into_vec();
+        buffers.retain_mut(|chunk| {
+            if chunk.offset >= end {
+                self.buffered -= chunk.bytes.len();
+                self.allocated -= chunk.allocation_size;
+                return false;
+            }
+            // The allocation is retained, so `allocation_size` is unchanged
+            let chunk_end = chunk.offset + chunk.bytes.len() as u64;
+            let excess = chunk_end.saturating_sub(end) as usize;
+            chunk.bytes.truncate(chunk.bytes.len() - excess);
+            self.buffered -= excess;
+            true
+        });
+        self.data = BinaryHeap::from(buffers);
     }
 }
 
@@ -796,6 +836,22 @@ mod test {
             max_len > MAX_CHUNKS,
             "buffer compacted on every frame (max observed len {max_len})"
         );
+    }
+
+    #[test]
+    fn truncate() {
+        let mut x = Assembler::new();
+        x.insert(0, Bytes::from_static(b"0123"), 4).unwrap();
+        x.insert(2, Bytes::from_static(b"23456"), 5).unwrap();
+        x.insert(8, Bytes::from_static(b"89"), 2).unwrap();
+        x.truncate(5);
+        assert_eq!(x.buffered, 7);
+        assert_eq!(x.allocated, 9);
+        assert_matches!(next(&mut x, 32), Some(y) if &y[..] == b"0123");
+        assert_matches!(next(&mut x, 32), Some(y) if &y[..] == b"4");
+        assert_matches!(next(&mut x, 32), None);
+        assert_eq!(x.buffered, 0);
+        assert_eq!(x.allocated, 0);
     }
 
     fn next_unordered(x: &mut Assembler) -> Chunk {
