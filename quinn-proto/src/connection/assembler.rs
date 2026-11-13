@@ -22,6 +22,11 @@ pub(super) struct Assembler {
     /// aka the stream offset.
     bytes_read: u64,
     end: u64,
+    /// Offset at or past which data is not handed out
+    limit: Option<u64>,
+    /// Number of passes over the buffers made on behalf of resets
+    #[cfg(test)]
+    passes: std::sync::atomic::AtomicUsize,
 }
 
 impl Assembler {
@@ -81,6 +86,16 @@ impl Assembler {
                     self.buffered -= start;
                 }
             }
+
+            // The heap yields the buffer with the lowest offset first, so nothing else is left
+            // to hand out once that one is at the limit
+            let max_length = match self.limit {
+                Some(limit) if limit <= chunk.offset => return None,
+                Some(limit) => {
+                    max_length.min(usize::try_from(limit - chunk.offset).unwrap_or(usize::MAX))
+                }
+                None => max_length,
+            };
 
             return Some(if max_length < chunk.bytes.len() {
                 self.bytes_read += max_length as u64;
@@ -250,6 +265,8 @@ impl Assembler {
             // Ordered reads consume a prefix of the stream
             State::Ordered => self.bytes_read.min(end),
             State::Unordered { recvd } => {
+                #[cfg(test)]
+                self.count_pass();
                 // Whatever was received has either been read or is still buffered, and buffers
                 // hold no duplicates in unordered mode
                 let received = recvd
@@ -276,8 +293,16 @@ impl Assembler {
         self.allocated = 0;
     }
 
+    /// Stop handing out data at or past `end`, which stays buffered
+    pub(super) fn hold_back(&mut self, end: u64) {
+        self.limit = Some(end);
+    }
+
     /// Discard buffered data at or past `end`
     pub(super) fn truncate(&mut self, end: u64) {
+        #[cfg(test)]
+        self.count_pass();
+        self.limit = Some(end);
         if end == 0 {
             self.clear();
             return;
@@ -299,6 +324,35 @@ impl Assembler {
             true
         });
         self.data = BinaryHeap::from(buffers);
+    }
+
+    #[cfg(test)]
+    fn count_pass(&self) {
+        self.passes
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Number of passes over the buffers made on behalf of resets
+    #[cfg(test)]
+    pub(super) fn passes(&self) -> usize {
+        self.passes.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Number of distinct bytes held in buffers that the application hasn't read
+    #[cfg(test)]
+    pub(super) fn unread_buffered(&self) -> u64 {
+        let mut ranges = RangeSet::new();
+        for chunk in &self.data {
+            let start = match self.state {
+                State::Ordered => chunk.offset.max(self.bytes_read),
+                State::Unordered { .. } => chunk.offset,
+            };
+            let end = chunk.offset + chunk.bytes.len() as u64;
+            if start < end {
+                ranges.insert(start..end);
+            }
+        }
+        ranges.iter().map(|range| range.end - range.start).sum()
     }
 }
 
