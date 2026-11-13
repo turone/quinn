@@ -23,6 +23,11 @@ pub(super) struct Assembler {
     /// aka the stream offset.
     bytes_read: u64,
     end: u64,
+    /// Offset at or past which data is not handed out
+    limit: Option<u64>,
+    /// Number of passes over buffered data made on behalf of resets
+    #[cfg(test)]
+    passes: std::sync::atomic::AtomicUsize,
 }
 
 impl Assembler {
@@ -69,6 +74,22 @@ impl Assembler {
             // Next buffer starts after the current read index
             return None;
         }
+
+        let max_length = match self.limit {
+            // Buffers are sorted by offset, so nothing is left to hand out once the next byte to
+            // read is at the limit
+            Some(limit) => {
+                let start = match ordered {
+                    true => self.bytes_read,
+                    false => self.data.front()?.offset,
+                };
+                match limit.checked_sub(start) {
+                    None | Some(0) => return None,
+                    Some(room) => max_length.min(usize::try_from(room).unwrap_or(usize::MAX)),
+                }
+            }
+            None => max_length,
+        };
 
         let mut front = self.data.pop_front()?;
         if ordered && let Some(skip) = self.bytes_read.checked_sub(front.offset) {
@@ -252,6 +273,8 @@ impl Assembler {
             // Ordered reads consume a prefix of the stream
             State::Ordered => self.bytes_read.min(end),
             State::Unordered { recvd } => {
+                #[cfg(test)]
+                self.count_pass();
                 // Whatever was received has either been read or is still buffered, and nothing
                 // is buffered twice in unordered mode
                 let received = recvd
@@ -278,8 +301,16 @@ impl Assembler {
         self.allocated = 0;
     }
 
+    /// Stop handing out data at or past `end`, without discarding it
+    pub(super) fn stop_reads_at(&mut self, end: u64) {
+        self.limit = Some(end);
+    }
+
     /// Discard buffered data at or past `end`
     pub(super) fn truncate(&mut self, end: u64) {
+        #[cfg(test)]
+        self.count_pass();
+        self.limit = Some(end);
         self.data.retain_mut(|chunk| {
             if chunk.offset >= end {
                 self.buffered -= chunk.bytes.len();
@@ -292,6 +323,35 @@ impl Assembler {
             self.buffered -= excess;
             true
         });
+    }
+
+    #[cfg(test)]
+    fn count_pass(&self) {
+        self.passes
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Number of passes over buffered data made on behalf of resets
+    #[cfg(test)]
+    pub(super) fn passes(&self) -> usize {
+        self.passes.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Number of distinct buffered bytes that the application hasn't read
+    #[cfg(test)]
+    pub(super) fn unread_buffered(&self) -> u64 {
+        let mut ranges = RangeSet::new();
+        for chunk in &self.data {
+            let start = match self.state {
+                State::Ordered => chunk.offset.max(self.bytes_read),
+                State::Unordered { .. } => chunk.offset,
+            };
+            let end = chunk.offset + chunk.bytes.len() as u64;
+            if start < end {
+                ranges.insert(start..end);
+            }
+        }
+        ranges.iter().map(|range| range.end - range.start).sum()
     }
 }
 

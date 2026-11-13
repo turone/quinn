@@ -110,9 +110,9 @@ impl Recv {
 
         self.stopped = true;
         // Issue flow control credit for unread data. A reset already did so, except for the data
-        // before its reliable size.
+        // it left buffered.
         let read_credits = match self.state {
-            RecvState::ResetRecvd { .. } => self.unread_reliable(),
+            RecvState::ResetRecvd { .. } => self.unread_before_truncation(),
             _ => self.end - self.assembler.bytes_read(),
         };
         self.assembler.clear();
@@ -191,7 +191,7 @@ impl Recv {
     }
 
     /// Returns `None` iff the reset was redundant. Otherwise, the number of unread bytes that a
-    /// stream which had been reset before abandoned by shrinking its reliable size: these are no
+    /// stream which had been reset before discarded by shrinking its reliable size: these are no
     /// longer subject to connection-level flow control.
     ///
     /// `reliable_size` is set for RESET_STREAM_AT frames.
@@ -224,6 +224,7 @@ impl Recv {
         if let RecvState::ResetRecvd {
             error_code: old_error_code,
             reliable_size: old_reliable_size,
+            truncated_size,
             reset_at,
             ..
         } = &mut self.state
@@ -242,34 +243,47 @@ impl Recv {
             if new_reliable_size >= *old_reliable_size {
                 return Ok(None);
             }
-            // Buffers are looked at only now, so that redundant frames stay cheap
-            unread =
-                Some(*old_reliable_size - self.assembler.bytes_read_before(*old_reliable_size));
             *old_reliable_size = new_reliable_size;
+            // Going through the buffered data for every frame would let a peer that shrinks the
+            // reliable size a byte at a time cause work out of proportion to what it sends.
+            // Data is therefore discarded right away only by a frame that at least halves the
+            // size it was last truncated at, as RESET_STREAM always does: that bounds the passes
+            // over the data by the logarithm of the first reliable size. A smaller step just
+            // stops the data from being delivered, and leaves it to be discarded, and credited,
+            // together with the stream.
+            if new_reliable_size > *truncated_size / 2 {
+                self.assembler.stop_reads_at(new_reliable_size);
+                return Ok(Some(0));
+            }
+            unread = Some(*truncated_size - self.assembler.bytes_read_before(*truncated_size));
+            *truncated_size = new_reliable_size;
         } else {
             self.state = RecvState::ResetRecvd {
                 size: final_offset.into(),
                 error_code,
                 reliable_size: new_reliable_size,
+                truncated_size: new_reliable_size,
                 reset_at: reliable_size.is_some(),
             };
         }
         // Data past the reliable size will never be read. Without a reliable size, this nukes all
         // buffers so that future reads fail immediately.
         self.assembler.truncate(new_reliable_size);
-        Ok(Some(
-            unread.map_or(0, |unread| unread - self.unread_reliable()),
-        ))
+        Ok(Some(unread.map_or(0, |unread| {
+            unread - self.unread_before_truncation()
+        })))
     }
 
-    /// Number of bytes before the reliable size of a reset which the application has yet to read
+    /// Number of bytes before the offset that a reset last truncated the stream's data at which
+    /// the application hasn't read
     ///
-    /// These stay subject to connection-level flow control until they are read or abandoned.
-    /// Zero unless the stream was reset by RESET_STREAM_AT.
-    pub(super) fn unread_reliable(&self) -> u64 {
+    /// These stay subject to connection-level flow control until they are read, discarded by a
+    /// later reset, or credited together with the stream. Zero unless the stream was reset by
+    /// RESET_STREAM_AT.
+    pub(super) fn unread_before_truncation(&self) -> u64 {
         match self.state {
-            RecvState::ResetRecvd { reliable_size, .. } => {
-                reliable_size - self.assembler.bytes_read_before(reliable_size)
+            RecvState::ResetRecvd { truncated_size, .. } => {
+                truncated_size - self.assembler.bytes_read_before(truncated_size)
             }
             RecvState::Recv { .. } => 0,
         }
@@ -402,6 +416,9 @@ impl<'a> Chunks<'a> {
                     reliable_size > 0 || self.read == 0,
                     "reset streams have empty buffers"
                 );
+                // Data that a smaller reliable size stopped from being delivered is credited with
+                // the stream
+                self.read += rs.unread_before_truncation();
                 let state = mem::replace(
                     &mut self.state,
                     ChunksState::Reset {
@@ -553,6 +570,12 @@ pub(super) enum RecvState {
         error_code: VarInt,
         /// Data before this offset is delivered before the reset, per RESET_STREAM_AT
         reliable_size: u64,
+        /// Offset that the stream's data was last truncated at, no lower than `reliable_size`
+        ///
+        /// Data between the two is not delivered anymore. It stays buffered, and subject to
+        /// connection-level flow control, until a later reset truncates it or the stream is
+        /// disposed of.
+        truncated_size: u64,
         /// Whether any of the frames that reset the stream was a RESET_STREAM_AT
         reset_at: bool,
     },
