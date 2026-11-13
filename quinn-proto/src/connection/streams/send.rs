@@ -40,6 +40,19 @@ impl Send {
         matches!(self.state, SendState::ResetSent)
     }
 
+    /// Whether the stream still produces STREAM frames
+    ///
+    /// Unless it was reset, a stream produces one even with nothing to send, which is what
+    /// announces a stream to the peer after a write of no data.
+    pub(super) fn produces_stream_frames(&self) -> bool {
+        match self.state {
+            SendState::Ready | SendState::DataSent { .. } => true,
+            SendState::ResetSent => false,
+            // Only data before the reliable size is left to send, if any
+            SendState::ResetAtSent { .. } => self.is_pending(),
+        }
+    }
+
     pub(super) fn finish(&mut self) -> Result<(), FinishError> {
         if let Some(error_code) = self.stop_reason {
             Err(FinishError::Stopped(error_code))
