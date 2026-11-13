@@ -1372,6 +1372,7 @@ mod tests {
             chunks.next(1024).unwrap_err(),
             crate::ReadError::Reset(0u32.into())
         );
+        assert_eq!(chunks.reset_final_size(), Some(4096));
         let _ = chunks.finalize();
         assert_eq!(client.data_recvd, 4096);
         assert_eq!(client.local_max_data - initial_max, 4096);
@@ -2366,6 +2367,7 @@ mod tests {
             msg(SPLIT..RELIABLE_SIZE)
         );
         assert_eq!(chunks.next(16), Err(crate::ReadError::Reset(ERROR)));
+        assert_eq!(chunks.reset_final_size(), Some(FINAL_SIZE));
         let _ = chunks.finalize();
 
         // The reset credited the whole stream, so neither data nor reads add credit
@@ -2406,6 +2408,7 @@ mod tests {
         let mut chunks = recv.read(false).unwrap();
         assert_eq!(chunks.next(16).unwrap().unwrap().bytes, msg(0..SPLIT));
         assert_eq!(chunks.next(16), Err(crate::ReadError::Reset(ERROR)));
+        assert_eq!(chunks.reset_final_size(), Some(FINAL_SIZE));
         let _ = chunks.finalize();
     }
 
@@ -2435,6 +2438,7 @@ mod tests {
                 msg(0..RELIABLE_SIZE)
             );
             assert_eq!(chunks.next(usize::MAX), Err(crate::ReadError::Reset(ERROR)));
+            assert_eq!(chunks.reset_final_size(), Some(FINAL_SIZE));
             let _ = chunks.finalize();
         }
     }
@@ -2500,7 +2504,57 @@ mod tests {
         };
         let mut chunks = recv.read(true).unwrap();
         assert_eq!(chunks.next(16), Err(crate::ReadError::Reset(ERROR)));
+        assert_eq!(chunks.reset_final_size(), Some(FINAL_SIZE));
         let _ = chunks.finalize();
+    }
+
+    #[test]
+    fn received_reset_reports_final_size() {
+        // A plain reset is reported right away
+        let mut client = make(Side::Client);
+        let id = StreamId::new(Side::Server, Dir::Uni, 0);
+        receive_msg(&mut client, 0..RELIABLE_SIZE);
+        let _ = client
+            .received_reset(frame::ResetStream {
+                reliable_size: None,
+                ..reset_at_frame(ERROR, 0)
+            })
+            .unwrap();
+        let mut pending = Retransmits::default();
+        let mut recv = RecvStream {
+            id,
+            state: &mut client,
+            pending: &mut pending,
+        };
+        assert_eq!(
+            recv.received_reset_with_final_size(),
+            Ok(Some((ERROR, FINAL_SIZE)))
+        );
+        recv.received_reset_with_final_size().unwrap_err();
+
+        // A reliable reset is reported once the data before the reliable size has been read
+        let mut client = make(Side::Client);
+        let _ = client
+            .received_reset(reset_at_frame(ERROR, RELIABLE_SIZE))
+            .unwrap();
+        receive_msg(&mut client, 0..RELIABLE_SIZE);
+        let mut recv = RecvStream {
+            id,
+            state: &mut client,
+            pending: &mut pending,
+        };
+        assert_eq!(recv.received_reset_with_final_size(), Ok(None));
+        let mut chunks = recv.read(true).unwrap();
+        assert_eq!(
+            chunks.next(usize::MAX).unwrap().unwrap().bytes,
+            msg(0..RELIABLE_SIZE)
+        );
+        assert_eq!(chunks.reset_final_size(), None, "reset is not reported yet");
+        let _ = chunks.finalize();
+        assert_eq!(
+            recv.received_reset_with_final_size(),
+            Ok(Some((ERROR, FINAL_SIZE)))
+        );
     }
 
     #[test]

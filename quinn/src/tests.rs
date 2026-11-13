@@ -1430,6 +1430,40 @@ async fn reset_at_delivers_reliable_data() {
         matches!(result, Err(crate::ReadError::Reset(code)) if code == ERROR),
         "{result:?}"
     );
+    assert_eq!(recv.reset_final_size(), Some(MSG.len() as u64));
+}
+
+#[tokio::test]
+async fn received_reset_reports_final_size() {
+    let _guard = subscribe();
+    let endpoint = endpoint();
+
+    let (client, server) = tokio::join!(
+        endpoint
+            .connect(endpoint.local_addr().unwrap(), "localhost")
+            .unwrap(),
+        async { endpoint.accept().await.unwrap().await }
+    );
+    let client = client.unwrap();
+    let server = server.unwrap();
+
+    const MSG: &[u8] = b"abandoned";
+    const ERROR: crate::VarInt = crate::VarInt::from_u32(7);
+    let mut send = client.open_uni().await.unwrap();
+    send.write_all(MSG).await.unwrap();
+    send.reset(ERROR).unwrap();
+
+    let mut recv = timeout(Duration::from_secs(5), server.accept_uni())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(recv.reset_final_size(), None);
+    let code = timeout(Duration::from_secs(5), recv.received_reset())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(code, Some(ERROR));
+    assert_eq!(recv.reset_final_size(), Some(MSG.len() as u64));
 }
 
 #[tokio::test]

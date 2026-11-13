@@ -248,14 +248,14 @@ impl Recv {
         Ok(true)
     }
 
-    /// The reset error code, once any reliable data has been read
-    pub(super) fn reset_code(&self) -> Option<VarInt> {
+    /// The reset error code and the final size of the stream, once any reliable data has been read
+    pub(super) fn reset_code_and_final_size(&self) -> Option<(VarInt, u64)> {
         match self.state {
             RecvState::ResetRecvd {
+                size,
                 error_code,
                 reliable_size,
-                ..
-            } if self.assembler.has_read_prefix(reliable_size) => Some(error_code),
+            } if self.assembler.has_read_prefix(reliable_size) => Some((error_code, size)),
             _ => None,
         }
     }
@@ -344,7 +344,7 @@ impl<'a> Chunks<'a> {
     pub fn next(&mut self, max_length: usize) -> Result<Option<Chunk>, ReadError> {
         let rs = match self.state {
             ChunksState::Readable(ref mut rs) => rs,
-            ChunksState::Reset(error_code) => {
+            ChunksState::Reset { error_code, .. } => {
                 return Err(ReadError::Reset(error_code));
             }
             ChunksState::Finished => {
@@ -360,9 +360,9 @@ impl<'a> Chunks<'a> {
 
         match rs.state {
             RecvState::ResetRecvd {
+                size: final_size,
                 error_code,
                 reliable_size,
-                ..
             } => {
                 if !rs.assembler.has_read_prefix(reliable_size) {
                     // Wait for the rest of the data before the reliable size
@@ -372,7 +372,13 @@ impl<'a> Chunks<'a> {
                     reliable_size > 0 || self.read == 0,
                     "reset streams have empty buffers"
                 );
-                let state = mem::replace(&mut self.state, ChunksState::Reset(error_code));
+                let state = mem::replace(
+                    &mut self.state,
+                    ChunksState::Reset {
+                        error_code,
+                        final_size,
+                    },
+                );
                 // At this point if we have `rs` self.state must be `ChunksState::Readable`
                 let recv = match state {
                     ChunksState::Readable(recv) => StreamRecv::Open(recv),
@@ -399,6 +405,21 @@ impl<'a> Chunks<'a> {
                     Err(ReadError::Blocked)
                 }
             }
+        }
+    }
+
+    /// The final size of the stream, once [`next()`](Self::next) has reported a reset by the peer
+    ///
+    /// The final size counts all data the peer sent on the stream, including data that was never
+    /// received or will never be read because of the reset. Protocols with their own flow
+    /// control, such as WebTransport over HTTP/3, need it to account for data abandoned by the
+    /// reset.
+    ///
+    /// Returns `None` unless `next()` has returned [`ReadError::Reset`].
+    pub fn reset_final_size(&self) -> Option<u64> {
+        match self.state {
+            ChunksState::Reset { final_size, .. } => Some(final_size),
+            _ => None,
         }
     }
 
@@ -458,7 +479,7 @@ impl Drop for Chunks<'_> {
 
 enum ChunksState {
     Readable(Box<Recv>),
-    Reset(VarInt),
+    Reset { error_code: VarInt, final_size: u64 },
     Finished,
     Finalized,
 }

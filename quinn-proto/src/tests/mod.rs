@@ -448,6 +448,7 @@ fn reset_stream() {
     let mut recv = pair.server_recv(server_ch, s);
     let mut chunks = recv.read(false).unwrap();
     assert_matches!(chunks.next(usize::MAX), Err(ReadError::Reset(ERROR)));
+    assert_eq!(chunks.reset_final_size(), Some(MSG.len() as u64));
     let _ = chunks.finalize();
     assert_matches!(pair.client_conn_mut(client_ch).poll(), None);
 }
@@ -488,6 +489,7 @@ fn reset_stream_at() {
         Ok(Some(chunk)) if chunk.bytes == MSG[..RELIABLE_SIZE]
     );
     assert_matches!(chunks.next(usize::MAX), Err(ReadError::Reset(ERROR)));
+    assert_eq!(chunks.reset_final_size(), Some(MSG.len() as u64));
     let _ = chunks.finalize();
     pair.drive();
 
@@ -2028,6 +2030,7 @@ fn test_flow_control(config: TransportConfig, window_size: usize) {
         chunks.next(usize::MAX).err(),
         Some(ReadError::Reset(VarInt(42)))
     );
+    assert_eq!(chunks.reset_final_size(), Some(window_size as u64));
     let _ = chunks.finalize();
 
     // Happy path

@@ -168,6 +168,21 @@ impl RecvStream<'_> {
     /// After returning `Ok(Some(_))` once, stream state will be discarded and all future calls will
     /// return `Err(ClosedStream)`.
     pub fn received_reset(&mut self) -> Result<Option<VarInt>, ClosedStream> {
+        Ok(self
+            .received_reset_with_final_size()?
+            .map(|(error_code, _)| error_code))
+    }
+
+    /// Like [`received_reset()`](Self::received_reset), but also returns the final size of the
+    /// stream
+    ///
+    /// The final size counts all data the peer sent on the stream, including data that was never
+    /// received or will never be read because of the reset. Protocols with their own flow
+    /// control, such as WebTransport over HTTP/3, need it to account for data abandoned by the
+    /// reset.
+    pub fn received_reset_with_final_size(
+        &mut self,
+    ) -> Result<Option<(VarInt, u64)>, ClosedStream> {
         let hash_map::Entry::Occupied(entry) = self.state.recv.entry(self.id) else {
             return Err(ClosedStream { _private: () });
         };
@@ -177,7 +192,7 @@ impl RecvStream<'_> {
         if s.stopped {
             return Err(ClosedStream { _private: () });
         }
-        let Some(code) = s.reset_code() else {
+        let Some(reset) = s.reset_code_and_final_size() else {
             return Ok(None);
         };
 
@@ -188,7 +203,7 @@ impl RecvStream<'_> {
             .stream_recv_freed(self.id, recv.expect("must have recv on reset"));
         self.state.queue_max_stream_id(self.pending);
 
-        Ok(Some(code))
+        Ok(Some(reset))
     }
 }
 

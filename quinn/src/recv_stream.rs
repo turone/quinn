@@ -55,6 +55,8 @@ pub struct RecvStream {
     is_0rtt: bool,
     all_data_read: bool,
     reset: Option<VarInt>,
+    /// Final size of the stream, once a reset by the peer has been observed
+    reset_final_size: Option<u64>,
 }
 
 impl RecvStream {
@@ -65,6 +67,7 @@ impl RecvStream {
             is_0rtt,
             all_data_read: false,
             reset: None,
+            reset_final_size: None,
         }
     }
 
@@ -315,9 +318,14 @@ impl RecvStream {
                 return Poll::Ready(Ok(Some(code)));
             }
 
-            match conn.inner.recv_stream(self.stream).received_reset() {
+            match conn
+                .inner
+                .recv_stream(self.stream)
+                .received_reset_with_final_size()
+            {
                 Err(_) => Poll::Ready(Ok(None)),
-                Ok(Some(error_code)) => {
+                Ok(Some((error_code, final_size))) => {
+                    self.reset_final_size = Some(final_size);
                     // Stream state has just now been freed, so the connection may need to issue new
                     // stream ID flow control credit
                     conn.wake();
@@ -337,6 +345,22 @@ impl RecvStream {
             }
         })
         .await
+    }
+
+    /// The final size of the stream, if it was reset by the peer
+    ///
+    /// Returns `Some` once this stream has observed the reset, which is no later than a read
+    /// failing with [`ReadError::Reset`] or [`received_reset()`](Self::received_reset) yielding
+    /// the reset error code. Returns `None` otherwise.
+    ///
+    /// The final size counts all data the peer sent on the stream, including data that was never
+    /// received or will never be read because of the reset. Protocols with their own flow
+    /// control, such as WebTransport over HTTP/3, need it to account for data abandoned by the
+    /// reset.
+    ///
+    /// [`ReadError::Reset`]: crate::ReadError::Reset
+    pub fn reset_final_size(&self) -> Option<u64> {
+        self.reset_final_size
     }
 
     /// Handle common logic related to reading out of a receive stream
@@ -374,6 +398,9 @@ impl RecvStream {
                 let mut recv = conn.inner.recv_stream(self.stream);
                 let mut chunks = recv.read(ordered)?;
                 let status = read_fn(&mut chunks);
+                if let Some(final_size) = chunks.reset_final_size() {
+                    self.reset_final_size = Some(final_size);
+                }
                 if chunks.finalize().should_transmit() {
                     conn.wake();
                 }
