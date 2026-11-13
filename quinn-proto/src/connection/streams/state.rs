@@ -2131,8 +2131,8 @@ mod tests {
             .reset_at(ERROR, RELIABLE_SIZE)
             .unwrap();
         assert_eq!(
-            server.buffered_data, RELIABLE_SIZE,
-            "abandoned data is released"
+            server.buffered_data, FINAL_SIZE,
+            "the buffer holding the reliable data is kept whole"
         );
 
         let mut retransmits = ThinRetransmits::default();
@@ -2266,7 +2266,7 @@ mod tests {
         );
         stream.reset(OTHER_ERROR).unwrap_err();
         assert_eq!(stream.reset_at(ERROR, RELIABLE_SIZE), Ok(()), "redundant");
-        assert_eq!(server.buffered_data, RELIABLE_SIZE);
+        assert_eq!(server.buffered_data, FINAL_SIZE);
 
         let (mut server, id, mut pending) = reset_at_sender(MSG);
         let mut stream = send_stream(&mut server, &mut pending, &state, id);
@@ -2304,7 +2304,7 @@ mod tests {
         send_stream(&mut server, &mut pending, &state, id)
             .reset_at(ERROR, SMALLER_SIZE)
             .unwrap();
-        assert_eq!(server.buffered_data, SMALLER_SIZE);
+        assert_eq!(server.buffered_data, FINAL_SIZE);
         let frame = write_reset_at(&mut server, &mut pending, &mut ThinRetransmits::default());
         assert_eq!(frame.reliable_size, Some(VarInt(SMALLER_SIZE)));
 
@@ -2338,6 +2338,64 @@ mod tests {
         server.reset_acked(id, Some(RELIABLE_SIZE));
         assert!(server.send.contains_key(&id));
         server.reset_acked(id, Some(0));
+        assert!(!server.send.contains_key(&id));
+    }
+
+    #[test]
+    fn reset_at_releases_whole_buffers() {
+        // Three buffers, as the application wrote them
+        const BUFFER: u64 = 4;
+        let mut server = make(Side::Server);
+        server.set_params(&TransportParameters {
+            initial_max_streams_uni: 1u32.into(),
+            initial_max_data: 64u32.into(),
+            initial_max_stream_data_uni: 64u32.into(),
+            reset_stream_at: true,
+            ..TransportParameters::default()
+        });
+        let (mut pending, state) = (Retransmits::default(), ConnState::Established);
+        let id = Streams {
+            state: &mut server,
+            conn_state: &state,
+        }
+        .open(Dir::Uni)
+        .unwrap();
+        let mut buffers = [
+            Bytes::from_static(b"0123"),
+            Bytes::from_static(b"4567"),
+            Bytes::from_static(b"89ab"),
+        ];
+        send_stream(&mut server, &mut pending, &state, id)
+            .write_chunks(&mut buffers)
+            .unwrap();
+        let sent = server.write_stream_frames(&mut Vec::new(), 128, false);
+        assert_eq!(sent[0].offsets, 0..3 * BUFFER);
+        assert_eq!(server.buffered_data, 3 * BUFFER);
+
+        // A reliable size inside of the second buffer releases the third at once
+        send_stream(&mut server, &mut pending, &state, id)
+            .reset_at(ERROR, BUFFER + 2)
+            .unwrap();
+        assert_eq!(server.buffered_data, 2 * BUFFER);
+
+        // The first buffer is released when its data is acknowledged, as usual
+        let ack = |server: &mut StreamsState, offsets| {
+            server.received_ack_of(frame::StreamMeta {
+                id,
+                offsets,
+                fin: false,
+            })
+        };
+        ack(&mut server, 0..BUFFER);
+        assert_eq!(server.buffered_data, BUFFER);
+        // The second is kept whole until all of its reliable data is acknowledged
+        ack(&mut server, BUFFER..BUFFER + 1);
+        assert_eq!(server.buffered_data, BUFFER);
+        ack(&mut server, BUFFER + 1..BUFFER + 2);
+        assert_eq!(server.buffered_data, 0);
+
+        assert!(server.send.contains_key(&id), "reset is unacknowledged");
+        server.reset_acked(id, Some(BUFFER + 2));
         assert!(!server.send.contains_key(&id));
     }
 
