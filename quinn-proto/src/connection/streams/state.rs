@@ -2542,6 +2542,56 @@ mod tests {
     }
 
     #[test]
+    fn reset_error_code_change_after_all_data_was_abandoned() {
+        // A RESET_STREAM frame with the final size of `MSG`
+        let reset_frame = |error_code| frame::ResetStream {
+            reliable_size: None,
+            ..reset_at_frame(error_code, 0)
+        };
+        let error_code = |result: Result<ShouldTransmit, TransportError>| result.unwrap_err().code;
+
+        // RESET_STREAM_AT after RESET_STREAM
+        let mut client = make(Side::Client);
+        let _ = client.received_reset(reset_frame(ERROR)).unwrap();
+        assert_eq!(
+            error_code(client.received_reset(reset_at_frame(OTHER_ERROR, 0))),
+            TransportErrorCode::STREAM_STATE_ERROR
+        );
+
+        // RESET_STREAM after RESET_STREAM_AT with a reliable size of zero
+        let mut client = make(Side::Client);
+        let _ = client.received_reset(reset_at_frame(ERROR, 0)).unwrap();
+        assert_eq!(
+            error_code(client.received_reset(reset_frame(OTHER_ERROR))),
+            TransportErrorCode::STREAM_STATE_ERROR
+        );
+
+        // RESET_STREAM after a RESET_STREAM that followed RESET_STREAM_AT
+        let mut client = make(Side::Client);
+        let _ = client
+            .received_reset(reset_at_frame(ERROR, RELIABLE_SIZE))
+            .unwrap();
+        let _ = client.received_reset(reset_frame(ERROR)).unwrap();
+        assert_eq!(
+            error_code(client.received_reset(reset_frame(OTHER_ERROR))),
+            TransportErrorCode::STREAM_STATE_ERROR
+        );
+
+        // Repeated RESET_STREAM frames are not compared, as without the extension
+        let mut client = make(Side::Client);
+        let _ = client.received_reset(reset_frame(ERROR)).unwrap();
+        let _ = client.received_reset(reset_frame(OTHER_ERROR)).unwrap();
+        let id = StreamId::new(Side::Server, Dir::Uni, 0);
+        let mut pending = Retransmits::default();
+        let mut recv = RecvStream {
+            id,
+            state: &mut client,
+            pending: &mut pending,
+        };
+        assert_eq!(recv.received_reset(), Ok(Some(ERROR)));
+    }
+
+    #[test]
     fn reset_at_smaller_reliable_size_unblocks_reader() {
         const SPLIT: u64 = 3;
         let mut client = make(Side::Client);
