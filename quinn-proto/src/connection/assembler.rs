@@ -246,6 +246,31 @@ impl Assembler {
         self.bytes_read
     }
 
+    /// Number of bytes before `end` consumed by the application
+    pub(super) fn bytes_read_before(&self, end: u64) -> u64 {
+        match &self.state {
+            // Ordered reads consume a prefix of the stream
+            State::Ordered => self.bytes_read.min(end),
+            State::Unordered { recvd } => {
+                // Whatever was received has either been read or is still buffered, and nothing
+                // is buffered twice in unordered mode
+                let received = recvd
+                    .iter()
+                    .map(|range| range.end.min(end).saturating_sub(range.start))
+                    .sum::<u64>();
+                let buffered = self
+                    .data
+                    .iter()
+                    .map(|chunk| {
+                        let chunk_end = chunk.offset + chunk.bytes.len() as u64;
+                        chunk_end.min(end).saturating_sub(chunk.offset)
+                    })
+                    .sum::<u64>();
+                received - buffered
+            }
+        }
+    }
+
     /// Discard all buffered data
     pub(super) fn clear(&mut self) {
         self.data.clear();
