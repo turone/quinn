@@ -222,31 +222,35 @@ impl Recv {
         let mut unread = None;
         if let RecvState::ResetRecvd {
             error_code: old_error_code,
-            reliable_size,
+            reliable_size: old_reliable_size,
+            reset_at,
             ..
         } = &mut self.state
         {
-            if *reliable_size == 0 {
-                // All data has already been abandoned
-                return Ok(None);
-            }
-            if *old_error_code != error_code {
+            // Once RESET_STREAM_AT is involved, a later frame may shrink the reliable size but
+            // must not change the error code, whichever of the two frame types it is. Repeated
+            // RESET_STREAM frames by themselves are not compared, as RFC 9000 doesn't ask for it.
+            let either_reset_at = *reset_at || reliable_size.is_some();
+            if either_reset_at && *old_error_code != error_code {
                 return Err(TransportError::STREAM_STATE_ERROR(
                     "reset error code changed",
                 ));
             }
-            // Only the smallest reliable size counts
-            if new_reliable_size >= *reliable_size {
+            *reset_at = either_reset_at;
+            // Only the smallest reliable size counts. At zero, all data has been abandoned.
+            if new_reliable_size >= *old_reliable_size {
                 return Ok(None);
             }
             // Buffers are looked at only now, so that redundant frames stay cheap
-            unread = Some(*reliable_size - self.assembler.bytes_read_before(*reliable_size));
-            *reliable_size = new_reliable_size;
+            unread =
+                Some(*old_reliable_size - self.assembler.bytes_read_before(*old_reliable_size));
+            *old_reliable_size = new_reliable_size;
         } else {
             self.state = RecvState::ResetRecvd {
                 size: final_offset.into(),
                 error_code,
                 reliable_size: new_reliable_size,
+                reset_at: reliable_size.is_some(),
             };
         }
         // Data past the reliable size will never be read. Without a reliable size, this nukes all
@@ -277,6 +281,7 @@ impl Recv {
                 size,
                 error_code,
                 reliable_size,
+                ..
             } if self.assembler.has_read_prefix(reliable_size) => Some((error_code, size)),
             _ => None,
         }
@@ -381,6 +386,7 @@ impl<'a> Chunks<'a> {
                 size: final_size,
                 error_code,
                 reliable_size,
+                ..
             } => {
                 if !rs.assembler.has_read_prefix(reliable_size) {
                     // Wait for the rest of the data before the reliable size
@@ -547,6 +553,8 @@ pub(super) enum RecvState {
         error_code: VarInt,
         /// Data before this offset is delivered before the reset, per RESET_STREAM_AT
         reliable_size: u64,
+        /// Whether any of the frames that reset the stream was a RESET_STREAM_AT
+        reset_at: bool,
     },
 }
 
