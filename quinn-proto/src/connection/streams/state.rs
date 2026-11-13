@@ -462,7 +462,7 @@ impl StreamsState {
             self.send
                 .get(&stream.id)
                 .and_then(|s| s.as_ref())
-                .is_some_and(|s| s.is_pending())
+                .is_some_and(|s| s.produces_stream_frames())
         })
     }
 
@@ -698,7 +698,7 @@ impl StreamsState {
             // Reset streams aren't removed from the pending list and still exist while the peer
             // hasn't acknowledged the reset, but should not generate STREAM frames, so we need to
             // check for them explicitly. RESET_STREAM_AT may likewise leave nothing to send.
-            if !stream.is_pending() {
+            if !stream.produces_stream_frames() {
                 continue;
             }
 

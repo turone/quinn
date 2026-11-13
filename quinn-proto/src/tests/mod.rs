@@ -423,6 +423,24 @@ fn finish_stream_simple() {
     let _ = chunks.finalize();
 }
 
+/// A write of no data announces the stream to the peer
+#[test]
+fn empty_write_opens_stream() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    let (client_ch, server_ch) = pair.connect();
+
+    let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+    assert_eq!(pair.client_send(client_ch, s).write(&[]), Ok(0));
+    pair.drive();
+
+    assert_matches!(
+        pair.server_conn_mut(server_ch).poll(),
+        Some(Event::Stream(StreamEvent::Opened { dir: Dir::Uni }))
+    );
+    assert_matches!(pair.server_streams(server_ch).accept(Dir::Uni), Some(stream) if stream == s);
+}
+
 #[test]
 fn reset_stream() {
     let _guard = subscribe();
