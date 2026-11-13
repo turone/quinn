@@ -49,6 +49,16 @@ pub trait Session: Send + Sync + 'static {
     /// If the 0-RTT-encrypted data has been accepted by the peer
     fn early_data_accepted(&self) -> Option<bool>;
 
+    /// Whether the handshake resumed an earlier session instead of authenticating the peer anew
+    ///
+    /// Returns `None` until that is settled, and for sessions that don't report it. A server
+    /// knows by the time [`handshake_data()`](Self::handshake_data) is available. So does a
+    /// client, unless the server asked for a second ClientHello: whether the handshake that
+    /// follows resumes a session is then known as it completes.
+    fn resumed(&self) -> Option<bool> {
+        None
+    }
+
     /// Returns `true` until the connection is fully established.
     fn is_handshaking(&self) -> bool;
 

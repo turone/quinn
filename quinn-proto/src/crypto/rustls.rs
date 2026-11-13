@@ -99,6 +99,17 @@ impl crypto::Session for TlsSession {
         }
     }
 
+    fn resumed(&self) -> Option<bool> {
+        match self.inner.handshake_kind()? {
+            HandshakeKind::Resumed => Some(true),
+            HandshakeKind::Full => Some(false),
+            // rustls reports this from the HelloRetryRequest on, while the ClientHello that
+            // answers it may still resume a session. Whether it did is settled before either
+            // endpoint gets its 1-RTT keys.
+            HandshakeKind::FullWithHelloRetryRequest => self.next_secrets.as_ref().map(|_| false),
+        }
+    }
+
     fn is_handshaking(&self) -> bool {
         self.inner.is_handshaking()
     }
