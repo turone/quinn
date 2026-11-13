@@ -48,6 +48,7 @@ pub struct TransportConfig {
     pub(crate) allow_spin: bool,
     pub(crate) datagram_receive_buffer_size: Option<usize>,
     pub(crate) datagram_send_buffer_size: usize,
+    pub(crate) reset_stream_at: bool,
     #[cfg(test)]
     pub(crate) deterministic_packet_numbers: bool,
 
@@ -309,6 +310,32 @@ impl TransportConfig {
         self
     }
 
+    /// Whether to accept reliable stream resets from the peer
+    ///
+    /// When enabled, the `reset_stream_at` transport parameter defined by
+    /// [draft-ietf-quic-reliable-stream-reset] is advertised. The peer may then reset a stream
+    /// with a RESET_STREAM_AT frame, which still delivers the data before its reliable size:
+    /// reads yield that data and only then report the reset. Protocols that begin a stream with
+    /// data the receiver cannot do without, such as the session ID of a WebTransport over HTTP/3
+    /// stream, rely on this.
+    ///
+    /// This only governs what the peer may send. Whether [`SendStream::reset_at()`] can be used
+    /// depends on the peer alone, see [`Connection::peer_supports_reset_stream_at()`].
+    ///
+    /// A server must keep this enabled for as long as clients may resume, with 0-RTT, sessions
+    /// that were established while it was enabled.
+    ///
+    /// Defaults to `false`. A RESET_STREAM_AT frame from the peer is then a connection error, as
+    /// it is for an endpoint that does not know the frame.
+    ///
+    /// [draft-ietf-quic-reliable-stream-reset]: https://datatracker.ietf.org/doc/draft-ietf-quic-reliable-stream-reset/
+    /// [`SendStream::reset_at()`]: crate::SendStream::reset_at
+    /// [`Connection::peer_supports_reset_stream_at()`]: crate::Connection::peer_supports_reset_stream_at
+    pub fn reset_stream_at(&mut self, value: bool) -> &mut Self {
+        self.reset_stream_at = value;
+        self
+    }
+
     /// Whether to force every packet number to be used
     ///
     /// By default, packet numbers are occasionally skipped to ensure peers aren't ACKing packets
@@ -394,6 +421,7 @@ impl Default for TransportConfig {
             allow_spin: true,
             datagram_receive_buffer_size: Some(STREAM_RWND as usize),
             datagram_send_buffer_size: 1024 * 1024,
+            reset_stream_at: false,
             #[cfg(test)]
             deterministic_packet_numbers: false,
 
@@ -430,6 +458,7 @@ impl fmt::Debug for TransportConfig {
             allow_spin,
             datagram_receive_buffer_size,
             datagram_send_buffer_size,
+            reset_stream_at,
             #[cfg(test)]
                 deterministic_packet_numbers: _,
             congestion_controller_factory: _,
@@ -462,6 +491,7 @@ impl fmt::Debug for TransportConfig {
             .field("allow_spin", allow_spin)
             .field("datagram_receive_buffer_size", datagram_receive_buffer_size)
             .field("datagram_send_buffer_size", datagram_send_buffer_size)
+            .field("reset_stream_at", reset_stream_at)
             // congestion_controller_factory not debug
             .field("enable_segmentation_offload", enable_segmentation_offload);
         if cfg!(feature = "qlog") {

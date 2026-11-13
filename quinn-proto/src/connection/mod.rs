@@ -2864,6 +2864,15 @@ impl Connection {
                     self.streams.received_max_streams(dir, count)?;
                 }
                 Frame::ResetStream(frame) => {
+                    if frame.reliable_size.is_some() && !self.config.reset_stream_at {
+                        // The peer must not send RESET_STREAM_AT unless we advertised
+                        // `reset_stream_at`. Without it, this is a frame of unknown type.
+                        let mut err = TransportError::FRAME_ENCODING_ERROR(
+                            "RESET_STREAM_AT without reset_stream_at transport parameter",
+                        );
+                        err.frame = Some(crate::frame::FrameType::RESET_STREAM_AT);
+                        return Err(err);
+                    }
                     if self.streams.received_reset(frame)?.should_transmit() {
                         self.spaces[SpaceId::Data].pending.max_data = true;
                     }
@@ -3730,6 +3739,13 @@ impl Connection {
     #[cfg(test)]
     pub(crate) fn path_mtu(&self) -> u16 {
         self.path.current_mtu()
+    }
+
+    /// Act as if the peer had advertised `reset_stream_at`, to send it frames it did not allow
+    #[cfg(test)]
+    pub(crate) fn force_peer_reset_stream_at(&mut self) {
+        self.peer_params.reset_stream_at = true;
+        self.streams.force_peer_reset_stream_at();
     }
 
     /// Whether we have 1-RTT data to send

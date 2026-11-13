@@ -216,6 +216,12 @@ impl StreamsState {
         }
     }
 
+    /// Act as if the peer had advertised `reset_stream_at`
+    #[cfg(test)]
+    pub(crate) fn force_peer_reset_stream_at(&mut self) {
+        self.peer_reset_stream_at = true;
+    }
+
     /// Ensure we have space for at least a full flow control window of remotely-initiated streams
     /// to be open, and notify the peer if the window has moved
     fn ensure_remote_streams(&mut self, dir: Dir) {

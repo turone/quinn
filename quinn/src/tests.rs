@@ -1384,7 +1384,9 @@ async fn split_accept_driver_lost_before_connection_spawn() {
 #[tokio::test]
 async fn reset_at_delivers_reliable_data() {
     let _guard = subscribe();
-    let endpoint = endpoint();
+    let mut cfg = TransportConfig::default();
+    cfg.reset_stream_at(true);
+    let endpoint = endpoint_with_config(cfg);
 
     let (client, server) = tokio::join!(
         endpoint

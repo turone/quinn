@@ -456,8 +456,7 @@ fn reset_stream() {
 #[test]
 fn reset_stream_at() {
     let _guard = subscribe();
-    let mut pair = Pair::default();
-    let (client_ch, server_ch) = pair.connect();
+    let (mut pair, client_ch, server_ch) = connect_with_reset_stream_at(true, true);
     assert!(
         pair.client_conn_mut(client_ch)
             .peer_supports_reset_stream_at()
@@ -504,6 +503,70 @@ fn reset_stream_at() {
         1
     );
     assert_matches!(pair.client_conn_mut(client_ch).poll(), None);
+}
+
+#[test]
+fn reset_stream_at_is_opt_in() {
+    let _guard = subscribe();
+    // By default, the transport parameter is not sent
+    let mut pair = Pair::default();
+    let (client_ch, server_ch) = pair.connect();
+    assert!(
+        !pair
+            .client_conn_mut(client_ch)
+            .peer_supports_reset_stream_at()
+    );
+    assert!(
+        !pair
+            .server_conn_mut(server_ch)
+            .peer_supports_reset_stream_at()
+    );
+    let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+    pair.client_send(client_ch, s).write(b"hello").unwrap();
+    assert_eq!(
+        pair.client_send(client_ch, s).reset_at(VarInt(42), 0),
+        Err(ResetAtError::Unsupported)
+    );
+
+    // An endpoint advertises what it accepts, regardless of what the peer accepts
+    let (mut pair, client_ch, server_ch) = connect_with_reset_stream_at(false, true);
+    assert!(
+        pair.client_conn_mut(client_ch)
+            .peer_supports_reset_stream_at()
+    );
+    assert!(
+        !pair
+            .server_conn_mut(server_ch)
+            .peer_supports_reset_stream_at()
+    );
+}
+
+#[test]
+fn reset_stream_at_rejected_unless_advertised() {
+    let _guard = subscribe();
+    let (mut pair, client_ch, server_ch) = connect_with_reset_stream_at(true, false);
+    // Make the client send a frame that the server did not allow
+    pair.client_conn_mut(client_ch).force_peer_reset_stream_at();
+    let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+    pair.client_send(client_ch, s).write(b"hello").unwrap();
+    pair.client_send(client_ch, s)
+        .reset_at(VarInt(42), 1)
+        .unwrap();
+    pair.drive();
+
+    // The server reacts as an endpoint that does not know the frame
+    assert_matches!(
+        pair.server_conn_mut(server_ch).poll(),
+        Some(Event::ConnectionLost { reason: ConnectionError::TransportError(ref error) })
+        if error.code == TransportErrorCode::FRAME_ENCODING_ERROR
+            && error.frame == Some(frame::FrameType::RESET_STREAM_AT)
+    );
+    assert_matches!(
+        pair.client_conn_mut(client_ch).poll(),
+        Some(Event::ConnectionLost { reason: ConnectionError::ConnectionClosed(ref close) })
+        if close.error_code == TransportErrorCode::FRAME_ENCODING_ERROR
+            && close.frame_type == Some(frame::FrameType::RESET_STREAM_AT)
+    );
 }
 
 #[test]
