@@ -13,6 +13,9 @@ pub(super) struct SendBuffer {
     unacked_len: usize,
     /// Acknowledged bytes removed from the first segment's view but still held by its allocation
     front_trimmed: usize,
+    /// Abandoned bytes removed from the last segment's view by `truncate` but still held by its
+    /// allocation
+    back_trimmed: usize,
     /// The first offset that hasn't been written by the application, i.e. the offset past the end of `unacked`
     offset: u64,
     /// The first offset that hasn't been sent
@@ -64,6 +67,9 @@ impl SendBuffer {
                     to_advance -= front.len();
                     self.unacked_segments.pop_front();
                     self.front_trimmed = 0;
+                    if self.unacked_segments.is_empty() {
+                        self.back_trimmed = 0;
+                    }
 
                     if self.unacked_segments.len() * 4 < self.unacked_segments.capacity() {
                         self.unacked_segments.shrink_to_fit();
@@ -171,6 +177,11 @@ impl SendBuffer {
     /// Release data at or past `end`, preserving the data before it for RESET_STREAM_AT
     ///
     /// The caller tracks the final size of the stream, which may exceed `end`.
+    ///
+    /// Segments are released whole, as they are when their data is acknowledged: a segment that
+    /// `end` falls into is kept until the data before `end` is acknowledged, and is never copied.
+    /// An application can therefore still tell from the release of a buffer it wrote that none
+    /// of its data is going to be sent anymore.
     pub(super) fn truncate(&mut self, end: u64) {
         debug_assert!(end <= self.offset);
         let base_offset = self.offset - self.unacked_len as u64;
@@ -184,18 +195,20 @@ impl SendBuffer {
             return;
         }
 
+        let last = self.unacked_segments.len() - 1;
         let mut keep = (end - base_offset) as usize;
         let mut segments = 0;
         for (i, segment) in self.unacked_segments.iter_mut().enumerate() {
             segments = i + 1;
             if segment.len() >= keep {
-                if segment.len() > keep {
-                    // Copy the retained prefix so the abandoned suffix's allocation is released
-                    *segment = Bytes::copy_from_slice(&segment[..keep]);
-                    if i == 0 {
-                        self.front_trimmed = 0;
-                    }
-                }
+                // The abandoned suffix stays allocated along with the data before it
+                let trimmed = segment.len() - keep;
+                segment.truncate(keep);
+                self.back_trimmed = match i == last {
+                    // A previous call may have trimmed this segment already
+                    true => self.back_trimmed + trimmed,
+                    false => trimmed,
+                };
                 break;
             }
             keep -= segment.len();
@@ -239,9 +252,9 @@ impl SendBuffer {
         self.unsent != self.offset || !self.retransmits.is_empty()
     }
 
-    /// Bytes still retained from application writes, including acknowledged data
+    /// Bytes still retained from application writes, including acknowledged and abandoned data
     pub(super) fn buffered(&self) -> u64 {
-        (self.unacked_len + self.front_trimmed) as u64
+        (self.unacked_len + self.front_trimmed + self.back_trimmed) as u64
     }
 }
 
@@ -443,7 +456,9 @@ mod tests {
     fn truncate() {
         let mut buf = SendBuffer::new();
         buf.write(Bytes::from_static(b"Hello, "));
-        buf.write(Bytes::from_static(b"world with extra data!"));
+        let tail = Bytes::from_static(b"world with extra data!");
+        let (tail_ptr, tail_len) = (tail.as_ptr(), tail.len() as u64);
+        buf.write(tail);
         assert_eq!(buf.poll_transmit(16), (0..16, false));
         assert_eq!(buf.poll_transmit(16), (16..23, true));
         buf.ack(16..23);
@@ -453,6 +468,9 @@ mod tests {
         assert_eq!(buf.offset(), 10);
         assert_eq!(aggregate_unacked(&buf), b"Hello, wor");
         assert_eq!(buf.unacked_segments.len(), 2);
+        // The segment that the truncation point falls into is kept whole, and not copied
+        assert_eq!(buf.unacked_segments[1].as_ptr(), tail_ptr);
+        assert_eq!(buf.buffered(), 7 + tail_len);
         assert!(buf.acks.is_empty());
         assert!(!buf.has_unsent_data());
 
@@ -464,6 +482,52 @@ mod tests {
         assert!(!buf.is_fully_acked());
         buf.ack(0..4);
         assert!(buf.is_fully_acked());
+        assert_eq!(buf.buffered(), 0);
+    }
+
+    #[test]
+    fn truncate_releases_whole_segments() {
+        let mut buf = SendBuffer::new();
+        for segment in [b"0123", b"4567", b"89ab"] {
+            buf.write(Bytes::from_static(segment));
+        }
+        assert_eq!(buf.poll_transmit(32), (0..12, true));
+        assert_eq!(buf.buffered(), 12);
+
+        // The last segment is released, the one being cut into is kept whole
+        buf.truncate(6);
+        assert_eq!(aggregate_unacked(&buf), b"012345");
+        assert_eq!(buf.buffered(), 8);
+        // Cutting further into the same segment changes nothing
+        buf.truncate(5);
+        assert_eq!(aggregate_unacked(&buf), b"01234");
+        assert_eq!(buf.buffered(), 8);
+
+        // A partly acknowledged segment stays, too
+        buf.ack(0..2);
+        assert_eq!(buf.buffered(), 8);
+        buf.ack(2..4);
+        assert_eq!(buf.buffered(), 4);
+        buf.ack(4..5);
+        assert!(buf.is_fully_acked());
+        assert_eq!(buf.buffered(), 0);
+    }
+
+    #[test]
+    fn truncate_into_earlier_segment() {
+        let mut buf = SendBuffer::new();
+        for segment in [b"0123", b"4567", b"89ab"] {
+            buf.write(Bytes::from_static(segment));
+        }
+        assert_eq!(buf.poll_transmit(32), (0..12, true));
+        buf.truncate(10);
+        assert_eq!(buf.buffered(), 12);
+
+        // The segments past the new truncation point are released with their abandoned data
+        buf.truncate(3);
+        assert_eq!(aggregate_unacked(&buf), b"012");
+        assert_eq!(buf.buffered(), 4);
+        buf.ack(0..3);
         assert_eq!(buf.buffered(), 0);
     }
 
