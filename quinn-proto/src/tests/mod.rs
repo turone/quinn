@@ -33,6 +33,7 @@ use crate::{
     shared::{ConnectionEventInner, DatagramConnectionEvent},
     transport_parameters::TransportParameters,
 };
+mod handshake_flags;
 mod util;
 use util::*;
 
@@ -933,6 +934,131 @@ fn client_discards_0rtt_packets() {
         Some(Event::Connected)
     );
     assert!(pair.client_conn_mut(client_ch).accepted_0rtt());
+}
+
+/// What both endpoints report about resumption and 0-RTT
+#[track_caller]
+fn assert_handshake_flags(
+    pair: &mut Pair,
+    client_ch: ConnectionHandle,
+    server_ch: ConnectionHandle,
+    resumed: bool,
+    zero_rtt_accepted: bool,
+) {
+    for (side, conn) in [
+        (Side::Client, &pair.client.connections[&client_ch]),
+        (Side::Server, &pair.server.connections[&server_ch]),
+    ] {
+        assert_eq!(conn.crypto_session().resumed(), Some(resumed), "{side:?}");
+        assert_eq!(
+            conn.zero_rtt_accepted(),
+            Some(zero_rtt_accepted),
+            "{side:?}"
+        );
+    }
+}
+
+#[test]
+fn handshake_flags() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    pair.server.handle_incoming = Box::new(validate_incoming);
+    let config = client_config();
+
+    // Nothing is known before the handshake
+    let client_ch = pair.begin_connect(config.clone());
+    let conn = pair.client_conn_mut(client_ch);
+    assert_eq!(conn.crypto_session().resumed(), None);
+    assert_eq!(conn.zero_rtt_accepted(), None);
+
+    // A full handshake
+    pair.drive();
+    let server_ch = pair.server.assert_accept();
+    assert_handshake_flags(&mut pair, client_ch, server_ch, false, false);
+    let now = pair.time;
+    pair.client_conn_mut(client_ch)
+        .close(now, VarInt(0), [][..].into());
+    pair.drive();
+
+    // A resumed session with 0-RTT
+    pair.client.addr = SocketAddr::new(
+        Ipv6Addr::LOCALHOST.into(),
+        CLIENT_PORTS.lock().unwrap().next().unwrap(),
+    );
+    let client_ch = pair.begin_connect(config);
+    let conn = pair.client_conn_mut(client_ch);
+    assert!(conn.has_0rtt());
+    // The client can't tell yet whether the server goes along with either
+    assert_eq!(conn.crypto_session().resumed(), None);
+    assert_eq!(conn.zero_rtt_accepted(), None);
+    let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+    pair.client_send(client_ch, s).write(b"0-RTT").unwrap();
+    pair.drive();
+    let server_ch = pair.server.assert_accept();
+    assert_handshake_flags(&mut pair, client_ch, server_ch, true, true);
+}
+
+#[test]
+fn handshake_flags_server_knows_before_handshake_completes() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    let config = client_config();
+    for resume in [false, true] {
+        let client_ch = pair.begin_connect(config.clone());
+        // The server processes the first flight of the client, which doesn't hear back yet
+        pair.drive_client();
+        pair.drive_server();
+        let server_ch = pair.server.assert_accept();
+        let conn = pair.server_conn_mut(server_ch);
+        assert!(conn.is_handshaking());
+        assert_eq!(conn.crypto_session().resumed(), Some(resume));
+        assert_eq!(conn.zero_rtt_accepted(), Some(resume));
+        let conn = pair.client_conn_mut(client_ch);
+        assert_eq!(conn.zero_rtt_accepted(), None);
+
+        pair.drive();
+        assert_handshake_flags(&mut pair, client_ch, server_ch, resume, resume);
+        let now = pair.time;
+        pair.client_conn_mut(client_ch)
+            .close(now, VarInt(0), [][..].into());
+        pair.drive();
+        pair.client.addr = SocketAddr::new(
+            Ipv6Addr::LOCALHOST.into(),
+            CLIENT_PORTS.lock().unwrap().next().unwrap(),
+        );
+    }
+}
+
+#[test]
+fn handshake_flags_resumption_without_0rtt() {
+    let _guard = subscribe();
+    // As in `zero_rtt_rejection`: the session is resumed with another application protocol,
+    // which rules out 0-RTT
+    let server_config = ServerConfig::with_crypto(Arc::new(server_crypto_with_alpn(vec![
+        "foo".into(),
+        "bar".into(),
+    ])));
+    let mut pair = Pair::new(Arc::new(EndpointConfig::default()), server_config);
+    let mut client_crypto = Arc::new(client_crypto_with_alpn(vec!["foo".into()]));
+    let client_ch = pair.begin_connect(ClientConfig::new(client_crypto.clone()));
+    pair.drive();
+    let server_ch = pair.server.assert_accept();
+    assert_handshake_flags(&mut pair, client_ch, server_ch, false, false);
+    let now = pair.time;
+    pair.client_conn_mut(client_ch)
+        .close(now, VarInt(0), [][..].into());
+    pair.drive();
+    pair.client.connections.clear();
+    pair.server.connections.clear();
+
+    let this = Arc::get_mut(&mut client_crypto).expect("QuicClientConfig is shared");
+    let inner = Arc::get_mut(&mut this.inner).expect("QuicClientConfig.inner is shared");
+    inner.alpn_protocols = vec!["bar".into()];
+    let client_ch = pair.begin_connect(ClientConfig::new(client_crypto));
+    assert!(pair.client_conn_mut(client_ch).has_0rtt());
+    pair.drive();
+    let server_ch = pair.server.assert_accept();
+    assert_handshake_flags(&mut pair, client_ch, server_ch, true, false);
 }
 
 #[test]

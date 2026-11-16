@@ -1380,6 +1380,31 @@ impl Connection {
         self.zero_rtt_enabled
     }
 
+    /// Whether 0-RTT data was accepted on this connection, if that is known yet
+    ///
+    /// A client learns whether the server accepted its 0-RTT data when the handshake completes.
+    /// A server decides whether to accept 0-RTT data from the client as it answers the
+    /// ClientHello with its own handshake flight, no later than [`Event::HandshakeDataReady`].
+    /// Having accepted it, the server may see streams and datagrams that the client sent before
+    /// the handshake completed, and that an attacker could therefore replay.
+    ///
+    /// Returns `None` until then. That includes a server which asked for a second ClientHello
+    /// and awaits it, although it will not accept 0-RTT data any more.
+    pub fn zero_rtt_accepted(&self) -> Option<bool> {
+        match self.side.side() {
+            Side::Client => match self.state.is_handshake() {
+                true => None,
+                false => Some(self.accepted_0rtt),
+            },
+            // 0-RTT keys exist iff the crypto layer accepted 0-RTT, which is settled by the time
+            // the handshake keys are available: see `init_0rtt`
+            Side::Server => match self.highest_space {
+                SpaceId::Initial => None,
+                _ => Some(self.zero_rtt_enabled),
+            },
+        }
+    }
+
     /// Whether there are any pending retransmits
     pub fn has_pending_retransmits(&self) -> bool {
         !self.spaces[SpaceId::Data].pending.is_empty(&self.streams)

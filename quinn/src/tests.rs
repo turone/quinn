@@ -738,7 +738,7 @@ async fn zero_rtt() {
     const MSG1: &[u8] = b"one";
     let endpoint2 = endpoint.clone();
     tokio::spawn(async move {
-        for _ in 0..2 {
+        for i in 0..2 {
             let incoming = endpoint2.accept().await.unwrap().accept().unwrap();
             let (connection, established) = incoming.into_0rtt().unwrap_or_else(|_| unreachable!());
             let c = connection.clone();
@@ -753,6 +753,9 @@ async fn zero_rtt() {
             s.write_all(MSG0).await.expect("write");
             s.finish().unwrap();
             established.await;
+            // The first connection is new to the server, the second resumes it with 0-RTT
+            assert_eq!(connection.resumed(), Some(i == 1));
+            assert_eq!(connection.zero_rtt_accepted(), Some(i == 1));
             info!("sending 1-RTT");
             let mut s = connection.open_uni().await.expect("open_uni");
             s.write_all(MSG1).await.expect("write");
@@ -769,6 +772,8 @@ async fn zero_rtt() {
         .expect("0-RTT succeeded without keys")
         .await
         .expect("connect");
+    assert_eq!(connection.resumed(), Some(false));
+    assert_eq!(connection.zero_rtt_accepted(), Some(false));
 
     {
         let mut stream = connection.accept_uni().await.expect("incoming streams");
@@ -802,6 +807,8 @@ async fn zero_rtt() {
     let msg = stream.read_to_end(usize::MAX).await.expect("read_to_end");
     assert_eq!(msg, MSG0);
     assert!(zero_rtt.await);
+    assert_eq!(connection.resumed(), Some(true));
+    assert_eq!(connection.zero_rtt_accepted(), Some(true));
 
     drop((stream, connection));
 

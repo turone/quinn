@@ -648,6 +648,43 @@ impl Connection {
             .peer_identity()
     }
 
+    /// Whether the handshake resumed an earlier session instead of authenticating the peer anew
+    ///
+    /// Returns `None` until that is settled, and if the configured
+    /// [`Session`](proto::crypto::Session) doesn't report it. An incoming connection knows by
+    /// the time [`handshake_data()`](Self::handshake_data) is available. So does an outgoing
+    /// one, unless the server asked for a second ClientHello: whether the handshake that
+    /// follows resumes a session is then known as it completes.
+    pub fn resumed(&self) -> Option<bool> {
+        self.0
+            .state
+            .lock("resumed")
+            .inner
+            .crypto_session()
+            .resumed()
+    }
+
+    /// Whether 0-RTT data was accepted on this connection, if that is known yet
+    ///
+    /// For an outgoing connection, this is whether the server accepted the 0-RTT data that was
+    /// sent, as reported by [`ZeroRttAccepted`]. It is known once the handshake completes.
+    ///
+    /// For an incoming connection, this is whether 0-RTT data from the client was accepted. It
+    /// is known by the time [`handshake_data()`](Self::handshake_data) is available. If it was,
+    /// streams and datagrams may carry data that the client sent before the handshake
+    /// completed, and that an attacker could therefore replay, see [`RecvStream::is_0rtt()`].
+    ///
+    /// Returns `None` until then.
+    ///
+    /// [`RecvStream::is_0rtt()`]: crate::RecvStream::is_0rtt
+    pub fn zero_rtt_accepted(&self) -> Option<bool> {
+        self.0
+            .state
+            .lock("zero_rtt_accepted")
+            .inner
+            .zero_rtt_accepted()
+    }
+
     /// A stable identifier for this connection
     ///
     /// Peer addresses and connection IDs can change, but this value will remain
