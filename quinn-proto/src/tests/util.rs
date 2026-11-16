@@ -288,6 +288,25 @@ impl Default for Pair {
     }
 }
 
+/// Connect a client and a server which accept reliable stream resets as given
+pub(super) fn connect_with_reset_stream_at(
+    client: bool,
+    server: bool,
+) -> (Pair, ConnectionHandle, ConnectionHandle) {
+    let mut server_config = server_config();
+    let mut transport = TransportConfig::default();
+    transport.reset_stream_at(server);
+    server_config.transport = Arc::new(transport);
+    let mut pair = Pair::new(Default::default(), server_config);
+
+    let mut client_config = client_config();
+    let mut transport = TransportConfig::default();
+    transport.reset_stream_at(client);
+    client_config.transport_config(Arc::new(transport));
+    let (client_ch, server_ch) = pair.connect_with(client_config);
+    (pair, client_ch, server_ch)
+}
+
 pub(super) struct TestEndpoint {
     pub(super) endpoint: Endpoint,
     pub(super) addr: SocketAddr,

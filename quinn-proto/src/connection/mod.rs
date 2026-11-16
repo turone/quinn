@@ -82,8 +82,8 @@ pub use streams::StreamsState;
 #[cfg(not(fuzzing))]
 use streams::StreamsState;
 pub use streams::{
-    Chunks, ClosedStream, FinishError, ReadError, ReadableError, RecvStream, SendStream,
-    ShouldTransmit, StreamEvent, Streams, WriteError, Written,
+    Chunks, ClosedStream, FinishError, ReadError, ReadableError, RecvStream, ResetAtError,
+    SendStream, ShouldTransmit, StreamEvent, Streams, WriteError, Written,
 };
 
 mod timer;
@@ -1287,6 +1287,13 @@ impl Connection {
         Datagrams { conn: self }
     }
 
+    /// Whether the peer accepts reliable stream resets
+    ///
+    /// When `true`, [`SendStream::reset_at()`] may be used.
+    pub fn peer_supports_reset_stream_at(&self) -> bool {
+        self.peer_params.reset_stream_at
+    }
+
     /// Returns connection statistics
     pub fn stats(&self) -> ConnectionStats {
         let mut stats = self.stats;
@@ -1628,8 +1635,8 @@ impl Connection {
 
         // Update state for confirmed delivery of frames
         if let Some(retransmits) = info.retransmits.get() {
-            for (id, _) in retransmits.reset_stream.iter() {
-                self.streams.reset_acked(*id);
+            for &(id, _, reliable_size) in retransmits.reset_stream.iter() {
+                self.streams.reset_acked(id, reliable_size);
             }
         }
 
@@ -2857,6 +2864,15 @@ impl Connection {
                     self.streams.received_max_streams(dir, count)?;
                 }
                 Frame::ResetStream(frame) => {
+                    if frame.reliable_size.is_some() && !self.config.reset_stream_at {
+                        // The peer must not send RESET_STREAM_AT unless we advertised
+                        // `reset_stream_at`. Without it, this is a frame of unknown type.
+                        let mut err = TransportError::FRAME_ENCODING_ERROR(
+                            "RESET_STREAM_AT without reset_stream_at transport parameter",
+                        );
+                        err.frame = Some(crate::frame::FrameType::RESET_STREAM_AT);
+                        return Err(err);
+                    }
                     if self.streams.received_reset(frame)?.should_transmit() {
                         self.spaces[SpaceId::Data].pending.max_data = true;
                     }
@@ -3723,6 +3739,13 @@ impl Connection {
     #[cfg(test)]
     pub(crate) fn path_mtu(&self) -> u16 {
         self.path.current_mtu()
+    }
+
+    /// Act as if the peer had advertised `reset_stream_at`, to send it frames it did not allow
+    #[cfg(test)]
+    pub(crate) fn force_peer_reset_stream_at(&mut self) {
+        self.peer_params.reset_stream_at = true;
+        self.streams.force_peer_reset_stream_at();
     }
 
     /// Whether we have 1-RTT data to send
