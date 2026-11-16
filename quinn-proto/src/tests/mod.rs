@@ -41,6 +41,8 @@ mod reset_at;
 mod reset_at_edges;
 mod token;
 
+mod path_validated;
+
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]
 use wasm_bindgen_test::wasm_bindgen_test as test;
 
@@ -3544,6 +3546,105 @@ fn connect_detects_mtu() {
         assert_eq!(pair.client_conn_mut(client_ch).path_mtu(), expected_mtu);
         assert_eq!(pair.server_conn_mut(server_ch).path_mtu(), expected_mtu);
     }
+}
+
+#[test]
+fn remote_address_validated() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+
+    // After the first flight, the server has not validated the address of the client yet
+    let client_ch = pair.begin_connect(client_config());
+    pair.drive_client();
+    pair.drive_server();
+    let server_ch = pair.server.assert_accept();
+    assert!(pair.server_conn_mut(server_ch).is_handshaking());
+    assert!(!pair.server_conn_mut(server_ch).remote_address_validated());
+    // The client chose the address of the server
+    assert!(pair.client_conn_mut(client_ch).remote_address_validated());
+    // The handshake validates the address of the client
+    pair.drive();
+    pair.finish_connect(client_ch, server_ch);
+    assert!(pair.server_conn_mut(server_ch).remote_address_validated());
+    assert!(pair.client_conn_mut(client_ch).remote_address_validated());
+
+    // After a migration, the new address is reported before it is validated
+    pair.client.addr = SocketAddr::new(
+        Ipv4Addr::new(127, 0, 0, 1).into(),
+        CLIENT_PORTS.lock().unwrap().next().unwrap(),
+    );
+    pair.client_conn_mut(client_ch).ping();
+    pair.drive_client();
+    pair.drive_server();
+    let client_addr = pair.client.addr;
+    let conn = pair.server_conn_mut(server_ch);
+    assert_eq!(conn.remote_address(), client_addr);
+    assert!(!conn.remote_address_validated());
+    // The client answers the path challenge
+    pair.drive();
+    let conn = pair.server_conn_mut(server_ch);
+    assert_eq!(conn.remote_address(), client_addr);
+    assert!(conn.remote_address_validated());
+}
+
+#[test]
+fn remote_address_validated_by_retry() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    pair.server.handle_incoming = Box::new(validate_incoming);
+    let _client_ch = pair.begin_connect(client_config());
+    // The client repeats its first flight with the token of a retry packet
+    for _ in 0..2 {
+        pair.drive_client();
+        pair.drive_server();
+    }
+    let server_ch = pair.server.assert_accept();
+    let conn = pair.server_conn_mut(server_ch);
+    assert!(conn.is_handshaking());
+    assert!(conn.remote_address_validated());
+}
+
+#[test]
+fn remote_address_validated_after_failed_migration() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    let (client_ch, server_ch) = pair.connect();
+    pair.drive();
+
+    // A packet of the client arrives from an address that the client is not at
+    let client_addr = pair.client.addr;
+    let spoofed_addr = SocketAddr::new(
+        Ipv4Addr::new(127, 0, 0, 1).into(),
+        CLIENT_PORTS.lock().unwrap().next().unwrap(),
+    );
+    pair.client_conn_mut(client_ch).ping();
+    pair.client.addr = spoofed_addr;
+    pair.drive_client();
+    pair.drive_server();
+    pair.client.addr = client_addr;
+    // What the server sent to that address is lost
+    pair.client.inbound.clear();
+    let conn = pair.server_conn_mut(server_ch);
+    assert_eq!(conn.remote_address(), spoofed_addr);
+    assert!(!conn.remote_address_validated());
+
+    // Nobody answers the path challenge, and the client stays silent meanwhile
+    for _ in 0..64 {
+        if pair.server_conn_mut(server_ch).remote_address() == client_addr {
+            break;
+        }
+        pair.time = pair.server.next_wakeup().expect("path validation timer");
+        pair.drive_server();
+    }
+    // The server goes back to the address that it had validated
+    let conn = pair.server_conn_mut(server_ch);
+    assert_eq!(conn.remote_address(), client_addr);
+    assert!(conn.remote_address_validated());
+
+    pair.drive();
+    let conn = pair.server_conn_mut(server_ch);
+    assert_eq!(conn.remote_address(), client_addr);
+    assert!(conn.remote_address_validated());
 }
 
 #[test]

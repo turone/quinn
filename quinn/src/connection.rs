@@ -580,6 +580,27 @@ impl Connection {
         self.0.state.lock("remote_address").inner.remote_address()
     }
 
+    /// Whether the peer has shown that it receives what is sent to
+    /// [`remote_address()`](Self::remote_address)
+    ///
+    /// The address of an incoming connection may still be unvalidated when the connection is
+    /// accepted, see [`Incoming::remote_address_validated()`], and is validated as the handshake
+    /// proceeds. An outgoing connection takes the address it connects to as validated.
+    ///
+    /// When the peer migrates, `remote_address()` changes with the first packet that arrives
+    /// from the new address, which may be an address that the peer merely claims to be at. This
+    /// returns `false` until the peer has answered a challenge sent to the new address. If it
+    /// never does, the connection goes back to the previous address.
+    ///
+    /// [`Incoming::remote_address_validated()`]: crate::Incoming::remote_address_validated
+    pub fn remote_address_validated(&self) -> bool {
+        self.0
+            .state
+            .lock("remote_address_validated")
+            .inner
+            .remote_address_validated()
+    }
+
     /// The local IP address which was used when the peer established
     /// the connection
     ///

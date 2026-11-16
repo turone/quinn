@@ -1103,6 +1103,22 @@ fn rt_threaded() -> Runtime {
 }
 
 #[tokio::test]
+async fn remote_address_validated() {
+    let _guard = subscribe();
+    let endpoint = endpoint();
+
+    let (client, server) = tokio::join!(
+        endpoint
+            .connect(endpoint.local_addr().unwrap(), "localhost")
+            .unwrap(),
+        async { endpoint.accept().await.unwrap().await }
+    );
+    // The client chose the address of the server, whose handshake validated that of the client
+    assert!(client.unwrap().remote_address_validated());
+    assert!(server.unwrap().remote_address_validated());
+}
+
+#[tokio::test]
 async fn rebind_recv() {
     let _guard = subscribe();
 
