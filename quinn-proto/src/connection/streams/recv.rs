@@ -210,7 +210,10 @@ impl Recv {
                 "lower than high water mark",
             ));
         }
-        self.credit_consumed_by(final_offset.into(), received, max_data)?;
+        // An earlier reset already accounted for the final size in connection-level flow control
+        if !self.state.is_reset() {
+            self.credit_consumed_by(final_offset.into(), received, max_data)?;
+        }
 
         let new_reliable_size = reliable_size.map_or(0, u64::from);
         if let RecvState::ResetRecvd {
