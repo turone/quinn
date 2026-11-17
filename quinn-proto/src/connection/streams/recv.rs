@@ -62,6 +62,11 @@ impl Recv {
         {
             debug!(end, final_offset, "final size error");
             return Err(TransportError::FINAL_SIZE_ERROR(""));
+        } else if frame.fin && end < self.end {
+            debug!(end, received = self.end, "final size error");
+            return Err(TransportError::FINAL_SIZE_ERROR(
+                "lower than high water mark",
+            ));
         }
 
         // A reset already accounted for the final size in connection-level flow control
