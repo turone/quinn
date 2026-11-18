@@ -557,6 +557,15 @@ impl Connection {
             if space_id == SpaceId::Data {
                 ack_eliciting |= self.can_send_1rtt(frame_space_1rtt);
             }
+            // A close packet carries only ACK and CONNECTION_CLOSE frames. Neither is ack-eliciting,
+            // so the packet is not subject to congestion control (RFC 9002 §3). Data that is still
+            // queued will never be sent, and must not hold CONNECTION_CLOSE back behind a full
+            // congestion window or the pacer: once closed, ACKs are no longer processed, so the
+            // window would never open and the peer would only learn about the close from a
+            // stateless reset or an idle timeout.
+            if close {
+                ack_eliciting = false;
+            }
 
             pad_datagram_to_mtu |= space_id == SpaceId::Data && self.config.pad_to_mtu;
 
