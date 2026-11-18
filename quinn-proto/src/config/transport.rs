@@ -30,6 +30,7 @@ pub struct TransportConfig {
     pub(crate) max_idle_timeout: Option<VarInt>,
     pub(crate) stream_receive_window: VarInt,
     pub(crate) receive_window: VarInt,
+    pub(crate) receive_scheduler: Option<ReceiveScheduler>,
     pub(crate) send_window: u64,
     pub(crate) send_fairness: bool,
 
@@ -126,6 +127,37 @@ impl TransportConfig {
     pub fn receive_window(&mut self, value: VarInt) -> &mut Self {
         self.receive_window = value;
         self
+    }
+
+    /// Schedule stream receive credit: windows that grow as the application reads, within a share
+    /// of the connection window
+    ///
+    /// Without a scheduler (the default), every stream may have up to `stream_receive_window`
+    /// bytes in flight, and a stream the application does not read keeps that much of the
+    /// connection window to itself. A few such streams can take the whole `receive_window`, and
+    /// the other streams of the connection stall until the application reads.
+    ///
+    /// With a scheduler, a stream starts with a window of [`ReceiveScheduler::new`]'s `quantum`
+    /// (the `initial_max_stream_data_*` transport parameters), and the window grows by the amount
+    /// the application reads, up to `stream_receive_window`. Data that was read is always
+    /// credited again, so a stream being read never loses its window; growth beyond that is only
+    /// granted while the credit issued to all streams and not yet read stays within
+    /// `receive_window` minus the `reserve`. A stream that is not read is not extended, so however
+    /// many of them there are, they hold no more than `receive_window - reserve` of credit they
+    /// grew into, plus the initial quantum of each, and the reserve keeps circulating among the
+    /// streams that are read.
+    pub fn receive_scheduler(&mut self, value: Option<ReceiveScheduler>) -> &mut Self {
+        self.receive_scheduler = value;
+        self
+    }
+
+    /// The window a new stream starts with: the scheduler's quantum, or the whole
+    /// `stream_receive_window` without a scheduler
+    pub(crate) fn initial_stream_window(&self) -> VarInt {
+        match self.receive_scheduler {
+            Some(s) => s.quantum.min(self.stream_receive_window),
+            None => self.stream_receive_window,
+        }
     }
 
     /// Maximum number of bytes retained from application writes across all streams of a connection
@@ -403,6 +435,7 @@ impl Default for TransportConfig {
             max_idle_timeout: Some(VarInt(30_000)),
             stream_receive_window: STREAM_RWND.into(),
             receive_window: VarInt::MAX,
+            receive_scheduler: None,
             send_window: (8 * STREAM_RWND).into(),
             send_fairness: true,
 
@@ -442,6 +475,7 @@ impl fmt::Debug for TransportConfig {
             max_idle_timeout,
             stream_receive_window,
             receive_window,
+            receive_scheduler,
             send_window,
             send_fairness,
             packet_threshold,
@@ -472,6 +506,7 @@ impl fmt::Debug for TransportConfig {
             .field("max_idle_timeout", max_idle_timeout)
             .field("stream_receive_window", stream_receive_window)
             .field("receive_window", receive_window)
+            .field("receive_scheduler", receive_scheduler)
             .field("send_window", send_window)
             .field("send_fairness", send_fairness)
             .field("packet_threshold", packet_threshold)
@@ -499,6 +534,26 @@ impl fmt::Debug for TransportConfig {
         }
 
         s.finish_non_exhaustive()
+    }
+}
+
+/// Stream receive credit scheduler, see [`TransportConfig::receive_scheduler`]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReceiveScheduler {
+    pub(crate) quantum: VarInt,
+    pub(crate) reserve: VarInt,
+}
+
+impl ReceiveScheduler {
+    /// A scheduler giving each stream a window of `quantum` bytes to start with, and holding
+    /// `reserve` bytes of the connection's `receive_window` back from windows that grow beyond
+    /// what was read
+    ///
+    /// `quantum` is also the least a stream being read keeps; a window never exceeds
+    /// `stream_receive_window`. A `reserve` of a few quanta lets that many streams make progress
+    /// while the others hold all the credit they may grow into.
+    pub fn new(quantum: VarInt, reserve: VarInt) -> Self {
+        Self { quantum, reserve }
     }
 }
 

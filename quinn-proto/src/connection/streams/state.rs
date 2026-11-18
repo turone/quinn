@@ -129,6 +129,8 @@ pub struct StreamsState {
     pub(super) send_window: u64,
     /// Configured upper bound for how much unacked data the peer can send us per stream
     pub(super) stream_receive_window: u64,
+    /// Receive credit scheduler: `None` gives every stream `stream_receive_window`
+    pub(super) scheduler: Option<Scheduler>,
 
     // Pertinent state from the TransportParameters supplied by the peer
     initial_max_stream_data_uni: VarInt,
@@ -183,6 +185,7 @@ impl StreamsState {
             buffered_data: 0,
             send_window,
             stream_receive_window: stream_receive_window.into(),
+            scheduler: None,
             initial_max_stream_data_uni: 0u32.into(),
             initial_max_stream_data_bidi_local: 0u32.into(),
             initial_max_stream_data_bidi_remote: 0u32.into(),
@@ -198,6 +201,60 @@ impl StreamsState {
         }
 
         this
+    }
+
+    /// Schedule receive credit: a new stream starts with `quantum`, windows grow by reading up
+    /// to `stream_receive_window`, and growth beyond what was read stays within `receive_window`
+    /// minus `reserve` (see [`crate::TransportConfig::receive_scheduler`]). Must precede the first
+    /// stream.
+    #[allow(unreachable_pub)] // fuzzing only
+    pub fn set_receive_scheduler(&mut self, quantum: u64, reserve: u64) {
+        debug_assert!(self.recv.values().all(Option::is_none));
+        self.scheduler = Some(Scheduler {
+            quantum: quantum.min(self.stream_receive_window),
+            reserve,
+            outstanding: 0,
+        });
+    }
+
+    /// The window a new receive stream starts with
+    pub(super) fn initial_stream_window(&self) -> u64 {
+        self.scheduler
+            .map_or(self.stream_receive_window, |s| s.quantum)
+    }
+
+    /// Credit issued to the peer and not yet read, over all receive streams; `None` without a
+    /// scheduler
+    #[cfg(test)]
+    pub(super) fn scheduled_outstanding(&self) -> Option<u64> {
+        self.scheduler.map(|s| s.outstanding)
+    }
+
+    /// Credit for a stream the application has just read `read` bytes from: the data read is
+    /// credited again, and the window grows by as much while the scheduler's pool has room.
+    ///
+    /// Returns whether a `MAX_STREAM_DATA` frame should be queued.
+    pub(super) fn schedule(&mut self, rs: &mut Recv, read: u64) -> ShouldTransmit {
+        let ceiling = self.stream_receive_window;
+        let receive_window = self.receive_window;
+        let Some(s) = &mut self.scheduler else {
+            return rs.max_stream_data(ceiling).1;
+        };
+        // The data read leaves the pool.
+        s.account(rs);
+        let outstanding = rs.accounted;
+        let target = ceiling.min(rs.window.saturating_add(read)).max(s.quantum);
+        let want = target.saturating_sub(outstanding);
+        // Credit for what was read keeps the pool where it was before the read: a stream being
+        // read never loses its window, whatever the others hold.
+        let recycled = want.min(read);
+        let room = receive_window
+            .saturating_sub(s.reserve)
+            .saturating_sub(s.outstanding + recycled);
+        let grown = (want - recycled).min(room);
+        rs.grant(recycled + grown);
+        s.account(rs);
+        rs.scheduled_max_stream_data()
     }
 
     pub(crate) fn set_params(&mut self, params: &TransportParameters) {
@@ -279,7 +336,10 @@ impl StreamsState {
                 let id = StreamId::new(self.side, dir, i);
                 self.send.remove(&id).unwrap();
                 if let Dir::Bi = dir {
-                    self.recv.remove(&id).unwrap();
+                    let recv = self.recv.remove(&id).unwrap();
+                    if let (Some(s), Some(StreamRecv::Open(rs))) = (&mut self.scheduler, recv) {
+                        s.release(&rs);
+                    }
                 }
             }
             self.next[dir as usize] = 0;
@@ -312,11 +372,10 @@ impl StreamsState {
             debug!("received illegal STREAM frame");
         })?;
 
-        let rs = match self
-            .recv
-            .get_mut(&id)
-            .map(get_or_insert_recv(self.stream_receive_window))
-        {
+        let rs = match self.recv.get_mut(&id).map(get_or_insert_recv(
+            self.scheduler
+                .map_or(self.stream_receive_window, |s| s.quantum),
+        )) {
             Some(rs) => rs,
             None => {
                 trace!("dropping frame for closed stream");
@@ -332,6 +391,11 @@ impl StreamsState {
         let (new_bytes, closed) =
             rs.ingest(frame, payload_len, self.data_recvd, self.local_max_data)?;
         self.data_recvd = self.data_recvd.saturating_add(new_bytes);
+        // A stream counts in the scheduler's pool from its first frame: the credit of a stream
+        // that is never read is there too.
+        if let Some(s) = &mut self.scheduler {
+            s.account(rs);
+        }
 
         if !rs.stopped {
             self.on_stream_frame(true, id);
@@ -372,11 +436,10 @@ impl StreamsState {
             ));
         }
 
-        let rs = match self
-            .recv
-            .get_mut(&id)
-            .map(get_or_insert_recv(self.stream_receive_window))
-        {
+        let rs = match self.recv.get_mut(&id).map(get_or_insert_recv(
+            self.scheduler
+                .map_or(self.stream_receive_window, |s| s.quantum),
+        )) {
             Some(stream) => stream,
             None => {
                 trace!("received RESET_STREAM on closed stream");
@@ -635,7 +698,12 @@ impl StreamsState {
             }
             retransmits.get_or_create().max_stream_data.insert(id);
 
-            let (max, _) = rs.max_stream_data(self.stream_receive_window);
+            // Under the scheduler, the credit decided when the data was read; otherwise the
+            // window from what has been read by now.
+            let max = match self.scheduler {
+                Some(_) => rs.granted(),
+                None => rs.max_stream_data(self.stream_receive_window).0,
+            };
             rs.record_sent_max_stream_data(max);
 
             trace!(stream = %id, max = max, "MAX_STREAM_DATA");
@@ -1126,7 +1194,10 @@ impl StreamsState {
     }
 
     pub(super) fn stream_recv_freed(&mut self, id: StreamId, recv: StreamRecv) {
-        self.free_recv.push(recv.free(self.stream_receive_window));
+        if let (Some(s), Some(rs)) = (&mut self.scheduler, recv.as_open_recv()) {
+            s.release(rs);
+        }
+        self.free_recv.push(recv.free(self.initial_stream_window()));
         self.stream_freed(id, StreamHalf::Recv);
     }
 
@@ -1139,6 +1210,33 @@ impl StreamsState {
             Dir::Bi if remote => self.initial_max_stream_data_bidi_local,
             Dir::Bi => self.initial_max_stream_data_bidi_remote,
         }
+    }
+}
+
+/// Receive credit scheduler ([`StreamsState::set_receive_scheduler`])
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Scheduler {
+    /// The window of a new stream, and the least a stream being read keeps
+    pub(super) quantum: u64,
+    /// Connection receive window held back from windows grown beyond what was read
+    reserve: u64,
+    /// Credit issued to the peer and not yet read, over the streams in the pool
+    outstanding: u64,
+}
+
+impl Scheduler {
+    /// Bring the pool up to date with what `rs` holds now
+    pub(super) fn account(&mut self, rs: &mut Recv) {
+        let now = rs.scheduled_outstanding();
+        debug_assert!(self.outstanding >= rs.accounted);
+        self.outstanding = self.outstanding.saturating_sub(rs.accounted) + now;
+        rs.accounted = now;
+    }
+
+    /// `rs` leaves the pool: the stream is done
+    fn release(&mut self, rs: &Recv) {
+        debug_assert!(self.outstanding >= rs.accounted);
+        self.outstanding = self.outstanding.saturating_sub(rs.accounted);
     }
 }
 
@@ -4195,3 +4293,7 @@ mod tests {
 #[cfg(test)]
 #[path = "state_reset_at_tests.rs"]
 mod reset_at_tests;
+
+#[cfg(test)]
+#[path = "state_scheduler_tests.rs"]
+mod scheduler_tests;
