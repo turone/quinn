@@ -792,6 +792,116 @@ fn congestion() {
     pair.client_send(client_ch, s).write(&[42; 1024]).unwrap();
 }
 
+/// Lose every packet the server sends until its congestion window is full of unacknowledged
+/// stream data, with more data still queued. Time advances in steps shorter than a PTO, so that
+/// pacing lets the window fill but no loss probe goes out. Returns the bytes sent.
+fn fill_congestion_window(pair: &mut Pair, server_ch: ConnectionHandle) -> u64 {
+    let s = pair.server_streams(server_ch).open(Dir::Uni).unwrap();
+    let window = pair.server_conn_mut(server_ch).congestion_window();
+    let data = vec![42; 4 * window as usize];
+    let written = pair.server_send(server_ch, s).write(&data).unwrap();
+    assert!(
+        written as u64 > window,
+        "the stream must outgrow the congestion window"
+    );
+    let mut sent = 0;
+    let mut quiet = 0;
+    for _ in 0..20 {
+        pair.server.drive(pair.time, pair.client.addr);
+        let n: usize = pair.server.outbound.drain(..).map(|(_, b)| b.len()).sum();
+        sent += n as u64;
+        quiet = if n == 0 { quiet + 1 } else { 0 };
+        if quiet == 3 {
+            break;
+        }
+        pair.time += Duration::from_millis(1);
+    }
+    // Full: not one more full-size packet fits (the check in `poll_transmit`).
+    let mtu = u64::from(pair.server_conn_mut(server_ch).path_mtu());
+    assert!(
+        quiet == 3 && sent + mtu >= window,
+        "only {sent} bytes sent, the window is {window}"
+    );
+    sent
+}
+
+/// A CONNECTION_CLOSE goes out at once while the congestion window is full and stream data is
+/// still queued: the close packet carries only ACK and CONNECTION_CLOSE frames, which are not
+/// congestion controlled (RFC 9002 §2, §7). Before, it was held back like stream data, and as a
+/// closed connection processes no acknowledgements that could free the window, the peer learned of
+/// the close only by idle timeout.
+#[test]
+fn close_with_full_congestion_window() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    let (client_ch, server_ch) = pair.connect();
+    fill_congestion_window(&mut pair, server_ch);
+    pair.server.drive(pair.time, pair.client.addr);
+    assert!(
+        pair.server.outbound.is_empty(),
+        "blocked by congestion control"
+    );
+
+    const REASON: &[u8] = b"bye";
+    let now = pair.time;
+    pair.server_conn_mut(server_ch)
+        .close(now, VarInt(42), REASON.into());
+    pair.server.drive(pair.time, pair.client.addr);
+    assert_eq!(
+        pair.server.outbound.len(),
+        1,
+        "the close packet goes out at once"
+    );
+    let idle_from = pair.time;
+    pair.drive();
+    assert_matches!(pair.client_conn_mut(client_ch).poll(),
+                    Some(Event::ConnectionLost { reason: ConnectionError::ApplicationClosed(
+                        ApplicationClose { error_code: VarInt(42), ref reason }
+                    )}) if reason == REASON);
+    assert!(
+        pair.time - idle_from < Duration::from_secs(1),
+        "the peer learns of the close without an idle timeout"
+    );
+}
+
+/// The same right after a burst of stream data, while pacing holds the rest back: the close is
+/// not paced either.
+#[test]
+fn close_right_after_a_burst() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    let (client_ch, server_ch) = pair.connect();
+    let s = pair.server_streams(server_ch).open(Dir::Uni).unwrap();
+    let window = pair.server_conn_mut(server_ch).congestion_window();
+    pair.server_send(server_ch, s)
+        .write(&vec![42; 4 * window as usize])
+        .unwrap();
+    pair.server.drive(pair.time, pair.client.addr);
+    assert!(!pair.server.outbound.is_empty(), "the burst goes out");
+    pair.server.outbound.clear();
+    pair.server.drive(pair.time, pair.client.addr);
+    assert!(pair.server.outbound.is_empty(), "the rest is held back");
+    let now = pair.time;
+    pair.server_conn_mut(server_ch)
+        .close(now, VarInt(7), Bytes::new());
+    pair.server.drive(pair.time, pair.client.addr);
+    assert_eq!(
+        pair.server.outbound.len(),
+        1,
+        "the close packet goes out at once"
+    );
+    pair.drive();
+    assert_matches!(
+        pair.client_conn_mut(client_ch).poll(),
+        Some(Event::ConnectionLost {
+            reason: ConnectionError::ApplicationClosed(ApplicationClose {
+                error_code: VarInt(7),
+                ..
+            })
+        })
+    );
+}
+
 #[test]
 fn high_latency_handshake() {
     let _guard = subscribe();
@@ -2796,6 +2906,53 @@ fn stop_during_finish() {
     assert_matches!(
         pair.client_conn_mut(client_ch).poll(),
         Some(Event::Stream(StreamEvent::Stopped { id, error_code: ERROR })) if id == s
+    );
+}
+
+/// CONNECTION_CLOSE is neither ack-eliciting nor congestion controlled: it must be sent even when
+/// the congestion window is full of unacknowledged stream data and more data is queued.
+#[test]
+fn close_not_blocked_by_congestion() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    let (client_ch, server_ch) = pair.connect();
+
+    // Queue far more than the initial congestion window, without letting any ACK come back
+    let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+    for _ in 0..256 {
+        let n = pair.client_send(client_ch, s).write(&[42; 1024]).unwrap();
+        assert_eq!(n, 1024);
+    }
+    pair.drive_client();
+    let in_flight = pair.server.inbound.len();
+    assert!(in_flight > 0);
+    // The client is now blocked by congestion control with data left to send
+    pair.drive_client();
+    assert_eq!(pair.server.inbound.len(), in_flight);
+
+    pair.client
+        .connections
+        .get_mut(&client_ch)
+        .unwrap()
+        .close(pair.time, VarInt(42), Bytes::new());
+    pair.drive_client();
+    assert_eq!(
+        pair.server.inbound.len(),
+        in_flight + 1,
+        "CONNECTION_CLOSE must not wait for the congestion window"
+    );
+
+    pair.drive();
+    let mut lost = None;
+    while let Some(event) = pair.server_conn_mut(server_ch).poll() {
+        if let Event::ConnectionLost { reason } = event {
+            lost = Some(reason);
+        }
+    }
+    assert_matches!(
+        lost,
+        Some(ConnectionError::ApplicationClosed(ApplicationClose { error_code, .. }))
+            if error_code == VarInt(42)
     );
 }
 
