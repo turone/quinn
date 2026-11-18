@@ -364,6 +364,12 @@ impl Connection {
             stats: ConnectionStats::default(),
             version,
         };
+        if let Some(scheduler) = this.config.receive_scheduler {
+            this.streams.set_receive_scheduler(
+                this.config.initial_stream_window().into(),
+                scheduler.reserve.into(),
+            );
+        }
         if path_validated {
             this.on_path_validated();
         }

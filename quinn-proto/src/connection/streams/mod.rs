@@ -144,9 +144,17 @@ impl<'a> RecvStream<'a> {
             hash_map::Entry::Occupied(s) => s,
             hash_map::Entry::Vacant(_) => return Err(ClosedStream { _private: () }),
         };
-        let stream = get_or_insert_recv(self.state.stream_receive_window)(entry.get_mut());
+        let stream = get_or_insert_recv(
+            self.state
+                .scheduler
+                .map_or(self.state.stream_receive_window, |s| s.quantum),
+        )(entry.get_mut());
 
         let (read_credits, stop_sending) = stream.stop()?;
+        // Unread data of a stopped stream is discarded: its credit leaves the scheduler's pool.
+        if let Some(s) = &mut self.state.scheduler {
+            s.account(stream);
+        }
         if stop_sending.should_transmit() {
             self.pending.stop_sending.push(frame::StopSending {
                 id: self.id,

@@ -16,6 +16,12 @@ pub(super) struct Recv {
     pub(super) state: RecvState,
     pub(super) assembler: Assembler,
     sent_max_stream_data: u64,
+    /// Under the receive scheduler: the `MAX_STREAM_DATA` value decided, sent or not
+    granted: u64,
+    /// Under the receive scheduler: the credit the stream held after its last read
+    pub(super) window: u64,
+    /// Under the receive scheduler: what the stream contributes to the pool
+    pub(super) accounted: u64,
     pub(super) end: u64,
     pub(super) stopped: bool,
 }
@@ -26,6 +32,9 @@ impl Recv {
             state: RecvState::default(),
             assembler: Assembler::new(),
             sent_max_stream_data: initial_max_data,
+            granted: initial_max_data,
+            window: initial_max_data,
+            accounted: 0,
             end: 0,
             stopped: false,
         })
@@ -36,8 +45,38 @@ impl Recv {
         self.state = RecvState::default();
         self.assembler.reinit();
         self.sent_max_stream_data = initial_max_data;
+        self.granted = initial_max_data;
+        self.window = initial_max_data;
+        self.accounted = 0;
         self.end = 0;
         self.stopped = false;
+    }
+
+    /// Credit issued to the peer and not yet read, as the receive scheduler counts it. A stopped
+    /// stream holds none: its data is discarded as it arrives.
+    pub(super) fn scheduled_outstanding(&self) -> u64 {
+        match self.stopped {
+            true => 0,
+            false => self.granted.saturating_sub(self.assembler.bytes_read()),
+        }
+    }
+
+    /// Under the receive scheduler: issue `n` more bytes of credit
+    pub(super) fn grant(&mut self, n: u64) {
+        self.granted += n;
+        self.window = self.granted.saturating_sub(self.assembler.bytes_read());
+    }
+
+    /// Under the receive scheduler: the credit decided so far
+    pub(super) fn granted(&self) -> u64 {
+        self.granted
+    }
+
+    /// Under the receive scheduler: whether the credit decided is worth a `MAX_STREAM_DATA`
+    /// frame — at least an eighth of the stream's window, as without the scheduler
+    pub(super) fn scheduled_max_stream_data(&self) -> ShouldTransmit {
+        let diff = self.granted.saturating_sub(self.sent_max_stream_data);
+        ShouldTransmit(self.can_send_flow_control() && diff > 0 && diff >= self.window / 8)
     }
 
     /// Process a STREAM frame
@@ -359,7 +398,11 @@ impl<'a> Chunks<'a> {
             Entry::Vacant(_) => return Err(ReadableError::ClosedStream),
         };
 
-        let recv = get_or_insert_recv(streams.stream_receive_window)(entry.get_mut());
+        let recv = get_or_insert_recv(
+            streams
+                .scheduler
+                .map_or(streams.stream_receive_window, |s| s.quantum),
+        )(entry.get_mut());
         if recv.stopped {
             return Err(ReadableError::ClosedStream);
         }
@@ -490,7 +533,7 @@ impl<'a> Chunks<'a> {
 
         // If the stream hasn't finished, we may need to issue stream-level flow control credit
         if let ChunksState::Readable(mut rs) = state {
-            let (_, max_stream_data) = rs.max_stream_data(self.streams.stream_receive_window);
+            let max_stream_data = self.streams.schedule(&mut rs, self.read);
             should_transmit |= max_stream_data.0;
             if max_stream_data.0 {
                 self.pending.max_stream_data.insert(self.id);
